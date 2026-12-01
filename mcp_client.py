@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sys
@@ -62,12 +63,15 @@ def _subprocess_env(**updates: str | None) -> dict[str, str]:
 
 
 # =========================================================
-# LLM
+# LLM (lightweight model for small extraction helpers)
 # =========================================================
 
 llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model="openai/gpt-oss-20b",
     api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
+    max_tokens=40,
+    max_retries=3,
+    temperature=0,
 )
 
 
@@ -232,17 +236,57 @@ async def get_all_tools() -> None:
 # Tavily MCP
 # =========================================================
 
-async def tavily_mcp_search(query: str):
+def _compact_tavily_result(
+    raw: Any,
+    max_items: int = 4,
+    max_chars: int = 1400,
+) -> str:
+    """Trim Tavily MCP output to concise snippets to reduce downstream tokens."""
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            text = " ".join(raw.split())
+            return text[:max_chars]
+
+    results = None
+    if isinstance(data, dict):
+        results = data.get("results")
+    elif isinstance(data, list):
+        results = data
+
+    if isinstance(results, list) and results:
+        lines: list[str] = []
+        for item in results[:max_items]:
+            if isinstance(item, dict):
+                title = str(item.get("title", "")).strip()
+                content = " ".join(str(item.get("content", "")).split())[:260]
+                url = str(item.get("url", "")).strip()
+                parts = [p for p in (title, content, url) if p]
+                if parts:
+                    lines.append("- " + " | ".join(parts))
+            else:
+                lines.append(f"- {' '.join(str(item).split())[:260]}")
+        compacted = "\n".join(lines)
+        return compacted[:max_chars]
+
+    text = " ".join(str(data).split())
+    return text[:max_chars]
+
+
+async def tavily_mcp_search(query: str) -> str:
     search_tool = await _get_server_tool(
         "tavily",
         "tavily_search",
     )
 
-    return await search_tool.ainvoke(
+    raw_result = await search_tool.ainvoke(
         {
             "query": query,
         }
     )
+    return _compact_tavily_result(raw_result)
 
 
 # =========================================================

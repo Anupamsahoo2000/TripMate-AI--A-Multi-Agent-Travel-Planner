@@ -56,12 +56,36 @@ if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
 
 # =========================
-# LLM - original model kept
+# Tiered LLMs with explicit token budgets
 # =========================
-llm = ChatGroq(
+router_llm = ChatGroq(
     model="qwen/qwen3.8-27b",
     api_key=GROQ_API_KEY,
+    max_tokens=220,
+    max_retries=3,
+    temperature=0,
 )
+
+specialist_llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    api_key=GROQ_API_KEY,
+    max_tokens=450,
+    max_retries=3,
+    temperature=0.2,
+    reasoning_effort="low",
+)
+
+planner_llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    api_key=GROQ_API_KEY,
+    max_tokens=900,
+    max_retries=3,
+    temperature=0.3,
+    reasoning_effort="low",
+)
+
+# Default alias kept for compatibility
+llm = planner_llm
 
 # =========================
 # State - original fields kept, new control fields added
@@ -113,14 +137,73 @@ AGENT_ORDER = [
 ]
 
 
-def _llm_text(system_prompt: str, user_prompt: str) -> str:
-    response = llm.invoke(
+def _llm_text(
+    system_prompt: str,
+    user_prompt: str,
+    model: ChatGroq | None = None,
+) -> str:
+    active_model = model or planner_llm
+    response = active_model.invoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
         ]
     )
     return str(response.content)
+
+
+def _clip_text(value: Any, max_chars: int = 1000) -> str:
+    """Normalize text/JSON values and cap length to keep prompts compact."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = str(value)
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def _filter_aviation_data(
+    raw_data: Any,
+    constraints: dict[str, Any],
+    query: str,
+    max_chars: int = 1000,
+) -> str:
+    """Keep only aviation entries/lines relevant to origin/destination when possible."""
+    raw_terms = [
+        str(constraints.get("origin", "")),
+        str(constraints.get("destination", "")),
+        query,
+    ]
+    keywords = {
+        word.lower()
+        for part in raw_terms
+        for word in part.replace(",", " ").split()
+        if len(word) >= 3
+    }
+
+    if isinstance(raw_data, list) and keywords:
+        matched = [
+            item
+            for item in raw_data
+            if any(kw in json.dumps(item, ensure_ascii=False).lower() for kw in keywords)
+        ]
+        if matched:
+            return _clip_text(matched[:10], max_chars)
+
+    text = str(raw_data or "")
+    if keywords and "\n" in text:
+        matched_lines = [
+            line for line in text.splitlines()
+            if any(kw in line.lower() for kw in keywords)
+        ]
+        if matched_lines:
+            return _clip_text("\n".join(matched_lines), max_chars)
+
+    return _clip_text(text, max_chars)
 
 
 def _json_from_llm(text: str) -> dict[str, Any]:
@@ -146,25 +229,38 @@ def _empty_constraints() -> dict[str, Any]:
 
 
 # =========================
-# Supervisor Agent + Input Guardrail
+# Supervisor Agent + Input Guardrail (single call)
 # =========================
 def supervisor_agent(state: TravelState):
     query = state["user_query"]
     llm_calls = state.get("llm_calls", 0)
 
-    guardrail_prompt = f"""
-Determine whether the following request belongs to travel planning or travel
-information. Valid requests can include destinations, flights, hotels, weather,
-budgets, visas, transportation, sightseeing, food, packing, or itineraries.
+    combined_prompt = f"""
+Validate and route this request for a travel-planning app.
 
-Block clearly unrelated requests and requests asking for harmful or illegal
-instructions. Do not block a valid travel request merely because some details
-are missing.
+1. Guardrail: Set "allowed": true for travel planning/info (destinations, flights, hotels, weather, budgets, visas, transport, sightseeing, food, packing, itineraries). Do not block merely because details are missing. Set "allowed": false only for clearly unrelated or harmful/illegal requests, and explain in "reason".
+2. Routing (when allowed=true): Pick only needed agents from:
+- flight_agent (flights/airports/airlines/airfare)
+- hotel_agent (hotels/stays/neighborhoods)
+- weather_agent (weather/season/packing)
+- budget_agent (cost/budget feasibility)
+- itinerary_agent (integrated plan; always include)
+3. Extract constraints into trip_constraints.
 
 Return strict JSON only:
 {{
   "allowed": true,
-  "reason": ""
+  "reason": "",
+  "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
+  "trip_constraints": {{
+    "destination": "",
+    "origin": "",
+    "duration": "",
+    "budget": "",
+    "travel_style": "",
+    "special_preferences": []
+  }},
+  "reasoning": ""
 }}
 
 User request:
@@ -174,19 +270,20 @@ User request:
     # Fail open on parser/model errors so a temporary JSON-format issue does not
     # break the original travel-planning behavior.
     try:
-        guardrail_raw = _llm_text(
-            "You are the input guardrail for a travel-planning application. "
-            "Return strict JSON only.",
-            guardrail_prompt,
+        raw = _llm_text(
+            "You are the guardrail and supervisor router for a travel planner. Return strict JSON only.",
+            combined_prompt,
+            model=router_llm,
         )
-        guardrail_result = _json_from_llm(guardrail_raw)
-        allowed = bool(guardrail_result.get("allowed", True))
-        guardrail_reason = str(guardrail_result.get("reason", "")).strip()
+        parsed = _json_from_llm(raw)
         llm_calls += 1
+        allowed = bool(parsed.get("allowed", True))
+        guardrail_reason = str(parsed.get("reason", "")).strip()
     except Exception as exc:
-        print(f"Guardrail fallback used: {exc}")
+        print(f"Supervisor/guardrail fallback used: {exc}")
         allowed = True
         guardrail_reason = "Guardrail validation fallback allowed the request."
+        parsed = {}
 
     if not allowed:
         reason = guardrail_reason or (
@@ -205,67 +302,26 @@ User request:
             "llm_calls": llm_calls,
         }
 
-    supervisor_prompt = f"""
-You are the supervisor of a multi-agent travel-planning system.
-Choose only the specialist agents needed for the request.
-
-Available agents:
-- flight_agent: flights, airports, airlines, routes, airfare, or booking advice
-- hotel_agent: hotels, accommodation, neighborhoods, or places to stay
-- weather_agent: weather, climate, season, forecast, or packing advice
-- budget_agent: cost, affordability, price limits, or budget feasibility
-- itinerary_agent: creates the integrated travel plan and must always be included
-
-Return strict JSON only using this schema:
-{{
-  "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
-  "trip_constraints": {{
-    "destination": "",
-    "origin": "",
-    "duration": "",
-    "budget": "",
-    "travel_style": "",
-    "special_preferences": []
-  }},
-  "reasoning": ""
-}}
-
-User request:
-{query}
-"""
-
-    try:
-        supervisor_raw = _llm_text(
-            "You route work to travel specialist agents. Return strict JSON only.",
-            supervisor_prompt,
-        )
-        parsed = _json_from_llm(supervisor_raw)
-        requested_agents = parsed.get("selected_agents", [])
-        selected_agents = [
-            name for name in AGENT_ORDER
-            if name in requested_agents and name in KNOWN_AGENTS
-        ]
-
-        # The itinerary agent integrates whichever specialist results were selected.
-        if "itinerary_agent" not in selected_agents:
-            selected_agents.append("itinerary_agent")
-
-        constraints = _empty_constraints()
-        parsed_constraints = parsed.get("trip_constraints", {})
-        if isinstance(parsed_constraints, dict):
-            constraints.update(parsed_constraints)
-
-        reasoning = str(parsed.get("reasoning", "")).strip()
-        llm_calls += 1
-    except Exception as exc:
-        print(f"Supervisor fallback used: {exc}")
-        # Original workflow behavior is preserved as the fallback.
+    requested_agents = parsed.get("selected_agents", []) if isinstance(parsed, dict) else []
+    selected_agents = [
+        name for name in AGENT_ORDER
+        if name in requested_agents and name in KNOWN_AGENTS
+    ]
+    if not selected_agents:
         selected_agents = AGENT_ORDER.copy()
-        constraints = _empty_constraints()
-        reasoning = (
-            "Supervisor parsing failed, so the original full travel workflow "
-            "was selected as a safe fallback."
-        )
+    elif "itinerary_agent" not in selected_agents:
+        selected_agents.append("itinerary_agent")
+
+    constraints = _empty_constraints()
+    parsed_constraints = parsed.get("trip_constraints", {}) if isinstance(parsed, dict) else {}
+    if isinstance(parsed_constraints, dict):
+        constraints.update(parsed_constraints)
+
+    reasoning = (
+        str(parsed.get("reasoning", "")).strip()
+        if isinstance(parsed, dict)
+        else ""
+    ) or "Supervisor created the agent plan."
 
     return {
         "guardrail_allowed": True,
@@ -292,7 +348,7 @@ def guardrail_blocked_agent(state: TravelState):
 
 
 # =========================
-# Flight Agent - original behavior kept
+# Flight Agent
 # =========================
 FLIGHT_AGENT_PROMPT = """
 You are a travel flight expert.
@@ -306,65 +362,56 @@ Airport Information:
 Airline Information:
 {airline_data}
 
-Generate:
-1. Likely departure airport
-2. Likely arrival airport
-3. Airlines serving this route
-4. Typical flight duration
-5. Estimated airfare range
-6. Peak season pricing warning
-7. Booking advice
-
-Return concise travel guidance.
+Provide concise bullet points (<180 words) covering:
+1. Likely departure & arrival airports
+2. Airlines serving this route
+3. Typical duration & estimated airfare range (note if live pricing is unavailable)
+4. Peak season pricing warning & booking tip
 """
 
 
 def flight_agent(state: TravelState):
     print("\nINSIDE FLIGHT AGENT\n")
     query = state["user_query"]
+    constraints = state.get("trip_constraints") or {}
+    llm_calls = state.get("llm_calls", 0)
 
     try:
         airports = asyncio.run(aviation_mcp_call("list_airports"))
         airlines = asyncio.run(aviation_mcp_call("list_airlines"))
 
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
-
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+            airport_data=_filter_aviation_data(airports, constraints, query, max_chars=1000),
+            airline_data=_filter_aviation_data(airlines, constraints, query, max_chars=1000),
         )
 
-        response = llm.invoke(
-            [
-                SystemMessage(content="You are an expert travel flight planner."),
-                HumanMessage(content=prompt),
-            ]
+        flight_data = _llm_text(
+            "You are an expert travel flight planner. Be concise.",
+            prompt,
+            model=specialist_llm,
         )
-        flight_data = response.content
+        llm_calls += 1
     except Exception as exc:
         flight_data = f"Flight information unavailable: {exc}"
 
     return {
         "flight_results": flight_data,
         "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "llm_calls": llm_calls,
     }
 
 
 # =========================
-# Hotel Agent - original behavior kept
+# Hotel Agent
 # =========================
 def hotel_agent(state: TravelState):
-    query = (
-        f"Best hotels for "
-        f"{state['user_query']}"
-    )
+    query = f"Best hotels for {state['user_query']}"
 
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
+        hotel_results = _clip_text(
+            asyncio.run(tavily_mcp_search(query)),
+            max_chars=1200,
         )
 
     except Exception as exc:
@@ -388,36 +435,29 @@ def hotel_agent(state: TravelState):
                 content="Hotel information processed."
             )
         ],
-        "llm_calls": (
-            state.get("llm_calls", 0) + 1
-        ),
     }
 
 
 # =========================
-# Weather Agent - original behavior kept
+# Weather Agent
 # =========================
 def weather_agent(state: TravelState):
-    city = extract_destination(
-        state["user_query"]
-    )
+    constraints = state.get("trip_constraints") or {}
+    city = str(constraints.get("destination", "")).strip()
+    llm_calls = state.get("llm_calls", 0)
+
+    if not city:
+        city = extract_destination(state["user_query"])
+        llm_calls += 1
 
     try:
-        weather_data = asyncio.run(
-            weather_mcp_search(city)
+        weather_data = _clip_text(asyncio.run(weather_mcp_search(city)), 500)
+        forecast_data = _clip_text(asyncio.run(forecast_mcp_search(city)), 700)
+
+        weather_results = (
+            f"Current Weather:\n{weather_data}\n\n"
+            f"Forecast:\n{forecast_data}"
         )
-
-        forecast_data = asyncio.run(
-            forecast_mcp_search(city)
-        )
-
-        weather_results = f"""
-Current Weather:
-{weather_data}
-
-Forecast:
-{forecast_data}
-"""
 
     except Exception as exc:
         print(
@@ -440,30 +480,32 @@ Forecast:
                 content="Weather information processed."
             )
         ],
+        "llm_calls": llm_calls,
     }
 
 
 # =========================
-# Budget Agent - new specialist
+# Budget Agent
 # =========================
 def budget_agent(state: TravelState):
     prompt = f"""
 Analyze whether this trip is realistic for the user's budget.
+Keep your response concise (<180 words) using short bullet points.
 
 User Query:
 {state['user_query']}
 
 Trip Constraints:
-{state.get('trip_constraints', {})}
+{_clip_text(state.get('trip_constraints', {}), 400)}
 
-Flight Results:
-{state.get('flight_results', '')}
+Flight Summary:
+{_clip_text(state.get('flight_results', ''), 800)}
 
-Hotel Results:
-{state.get('hotel_results', '')}
+Hotel Summary:
+{_clip_text(state.get('hotel_results', ''), 800)}
 
-Weather Results:
-{state.get('weather_results', '')}
+Weather Summary:
+{_clip_text(state.get('weather_results', ''), 500)}
 
 Return:
 1. Estimated cost categories
@@ -474,54 +516,50 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(content="You are a practical travel budget analyst."),
-            HumanMessage(content=prompt),
-        ]
+    budget_results = _llm_text(
+        "You are a practical travel budget analyst. Be concise.",
+        prompt,
+        model=specialist_llm,
     )
 
     return {
-        "budget_results": response.content,
+        "budget_results": budget_results,
         "messages": [AIMessage(content="Budget assessment generated.")],
         "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
 
 # =========================
-# Itinerary Agent - original behavior extended with selected results
+# Itinerary Agent
 # =========================
 def itinerary_agent(state: TravelState):
     prompt = f"""
-Create a complete travel itinerary.
+Create a clear, practical, budget-aware day-by-day travel itinerary draft ready for human review.
+Keep formatting compact and readable (concise bullets per day).
 
 User Query:
 {state['user_query']}
 
 Trip Constraints:
-{state.get('trip_constraints', {})}
+{_clip_text(state.get('trip_constraints', {}), 400)}
 
-Flight Results:
-{state.get('flight_results', '')}
+Flight Summary:
+{_clip_text(state.get('flight_results', ''), 800)}
 
-Hotel Results:
-{state.get('hotel_results', '')}
+Hotel Summary:
+{_clip_text(state.get('hotel_results', ''), 800)}
 
-Weather Results:
-{state.get('weather_results', '')}
+Weather Summary:
+{_clip_text(state.get('weather_results', ''), 500)}
 
-Budget Results:
-{state.get('budget_results', '')}
-
-Make the itinerary practical, budget-aware, and easy to follow.
-Create a clear draft that is ready for human review.
+Budget Summary:
+{_clip_text(state.get('budget_results', ''), 700)}
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(content="You are an expert travel planner."),
-            HumanMessage(content=prompt),
-        ]
+    itinerary = _llm_text(
+        "You are an expert travel planner. Produce a crisp, actionable itinerary.",
+        prompt,
+        model=planner_llm,
     )
 
     approval_request = (
@@ -530,7 +568,7 @@ Create a clear draft that is ready for human review.
     )
 
     return {
-        "itinerary": response.content,
+        "itinerary": itinerary,
         "approval_request": approval_request,
         "messages": [AIMessage(content="Draft itinerary created for human review.")],
         "llm_calls": state.get("llm_calls", 0) + 1,
@@ -567,21 +605,55 @@ def human_approval_agent(state: TravelState):
 
 
 # =========================
-# Final Response Agent - original format kept, HITL feedback added
+# Final Response Agent - skip duplicate LLM call when approved without feedback
 # =========================
+def _build_approved_final_response(state: TravelState) -> str:
+    """Assemble the final 7-section plan directly from approved state (0 LLM tokens)."""
+    constraints = state.get("trip_constraints") or {}
+    summary_parts = [
+        f"- **Request:** {state.get('user_query', '').strip()}",
+        f"- **Destination:** {constraints.get('destination') or 'As requested'}",
+        f"- **Origin:** {constraints.get('origin') or 'Not specified'}",
+        f"- **Duration:** {constraints.get('duration') or 'Not specified'}",
+        f"- **Budget:** {constraints.get('budget') or 'Flexible'}",
+    ]
+    sections = [
+        "## 1. Trip Summary\n" + "\n".join(summary_parts),
+        "## 2. Flight Information\n"
+        + (state.get("flight_results") or "Flight agent was not required for this query. Note: live flight APIs may not return ticket prices."),
+        "## 3. Hotel Suggestions\n"
+        + (state.get("hotel_results") or "Hotel agent was not required for this query."),
+        "## 4. Weather Information\n"
+        + (state.get("weather_results") or "Weather agent was not required for this query. Check local forecasts closer to departure."),
+        "## 5. Day-by-Day Itinerary\n"
+        + (state.get("itinerary") or "No itinerary draft generated."),
+        "## 6. Estimated Budget\n"
+        + (state.get("budget_results") or "Budget agent was not required for this query."),
+        "## 7. Final Recommendations\n"
+        "- Verify live airfares and hotel availability before booking.\n"
+        "- Recheck the local weather forecast 3–5 days prior to departure and pack accordingly.",
+    ]
+    return "\n\n".join(sections)
+
+
 def final_agent(state: TravelState):
-    if state.get("approved", False):
-        review_instruction = (
-            "The user approved the draft. Preserve its decisions while polishing it."
-        )
-    else:
-        review_instruction = f"""
-The user requested a revision. Apply this feedback carefully:
-{state.get('human_feedback', '') or 'Improve the draft before finalizing it.'}
-"""
+    feedback = str(state.get("human_feedback", "")).strip()
+
+    if state.get("approved", False) and not feedback:
+        final_content = _build_approved_final_response(state)
+        return {
+            "final_response": final_content,
+            "messages": [AIMessage(content=final_content)],
+            "llm_calls": state.get("llm_calls", 0),
+        }
+
+    review_instruction = (
+        f"The user requested a revision. Apply this feedback carefully:\n"
+        f"{feedback or 'Improve the draft before finalizing it.'}"
+    )
 
     final_prompt = f"""
-Generate the final travel response for the user.
+Revise and finalize the travel response using the user's feedback.
 
 Human Review:
 {review_instruction}
@@ -589,25 +661,16 @@ Human Review:
 User Request:
 {state['user_query']}
 
-Supervisor Constraints:
-{state.get('trip_constraints', {})}
-
-Flights:
-{state.get('flight_results', '')}
-
-Hotels:
-{state.get('hotel_results', '')}
-
-Weather:
-{state.get('weather_results', '')}
-
-Budget Analysis:
-{state.get('budget_results', '')}
+Constraints: {_clip_text(state.get('trip_constraints', {}), 350)}
+Flights: {_clip_text(state.get('flight_results', ''), 650)}
+Hotels: {_clip_text(state.get('hotel_results', ''), 650)}
+Weather: {_clip_text(state.get('weather_results', ''), 450)}
+Budget: {_clip_text(state.get('budget_results', ''), 650)}
 
 Draft Itinerary:
-{state.get('itinerary', '')}
+{_clip_text(state.get('itinerary', ''), 2000)}
 
-Format the final answer beautifully using these sections:
+Format concisely with these sections:
 1. Trip Summary
 2. Flight Information
 3. Hotel Suggestions
@@ -616,18 +679,13 @@ Format the final answer beautifully using these sections:
 6. Estimated Budget
 7. Final Recommendations
 
-Important:
-- Be clear and practical.
-- Mention that live flight APIs may not provide ticket prices when pricing is unavailable.
-- Include weather-based travel advice.
-- Keep the response useful for real travel planning.
-- Incorporate the human feedback when revision was requested.
+Keep it practical, incorporate the feedback, mention when live flight pricing is unavailable, and include weather advice.
 """
 
-    response = llm.invoke(
+    response = planner_llm.invoke(
         [
             SystemMessage(
-                content="You are a professional AI travel booking assistant."
+                content="You are a professional AI travel booking assistant. Be concise."
             ),
             HumanMessage(content=final_prompt),
         ]
